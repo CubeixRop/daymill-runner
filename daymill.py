@@ -122,13 +122,29 @@ class Store:
                 AND first_day<=? AND clock<=? AND NOT EXISTS
                 (SELECT 1 FROM runs WHERE flow=f.id AND day=?)""",
                 (day, now.strftime("%H:%M"), day)).fetchall()
-            return [self.start(f[0], day)[0] for f in due]
+            started = []
+            for f in due:
+                try:
+                    started.append(self.start(f[0], day)[0])
+                except (ValueError, RecursionError):
+                    # Old saved input can be invalid. start() has rolled back the
+                    # entire batch; isolate it so other daily flows still start.
+                    with self.db as db:
+                        db.execute("UPDATE flows SET active=0 WHERE id=?", (f[0],))
+                        db.execute("INSERT OR REPLACE INTO failures VALUES (?,?,1,1)",
+                                   (f[0], "Invalid saved inputs; edit and resume",))
+            return started
 
     def toggle(self, ident):
         with self.mutex, self.db as db:
             self.flow(ident)
             db.execute("UPDATE flows SET active=1-active WHERE id=?", (ident,))
             db.execute("DELETE FROM failures WHERE flow=?", (ident,))
+
+    def _invalidate_report(self, rid):
+        # Called in the same transaction that changes the settled batch.
+        self.db.execute("DELETE FROM settings WHERE name=?", (f"report-{rid}",))
+        self.db.execute("DELETE FROM notifications WHERE run=?", (rid,))
 
     def repair(self, rid):
         """Replace the recipe for incomplete reads only, while no workers own them."""
@@ -146,7 +162,7 @@ class Store:
             db.execute("UPDATE runs SET plan=?,attempts=? WHERE id=?", (f["plan"], f["attempts"], rid))
             db.execute("""UPDATE jobs SET state='queued',error='',finished=NULL,due=0
                           WHERE run=? AND state='failed'""", (rid,))
-            db.execute("DELETE FROM settings WHERE name=?", (f"report-{rid}",))
+            self._invalidate_report(rid)
 
     def claim(self, now=None):
         now = time.time() if now is None else now
@@ -171,11 +187,12 @@ class Store:
         if not problem:
             try:
                 result = brief_json(output)
-                if len(result) > 16384:
+                if len(result.encode("utf-8")) > 16384:
                     problem = Problem("result over 16 KiB; narrow the extraction")
                     result = ""
-            except (TypeError, ValueError):
-                problem = Problem("result is not JSON")
+            except (TypeError, ValueError, RecursionError):
+                result = ""
+                problem = Problem("result is not valid UTF-8 JSON")
         if problem:
             error = problem.code
             if not job["readonly"]:
@@ -207,9 +224,9 @@ class Store:
     def resolve(self, ident, action):
         require(action in ("confirmed", "not_applied", "skip"), "Invalid resolution")
         with self.mutex, self.db as db:
-            j = db.execute("SELECT state FROM jobs WHERE id=?", (ident,)).fetchone()
+            j = db.execute("SELECT state,run FROM jobs WHERE id=?", (ident,)).fetchone()
             require(j and j[0] in ("failed", "review"), "Job is no longer pending review")
-            db.execute("DELETE FROM settings WHERE name='report-'||(SELECT run FROM jobs WHERE id=?)",(ident,))
+            self._invalidate_report(j["run"])
             if action == "not_applied":
                 db.execute("UPDATE jobs SET state='queued',due=0,error='',finished=NULL WHERE id=?", (ident,))
             elif action == "confirmed":
@@ -288,7 +305,15 @@ def model_advice(context):
     req = urllib.request.Request(endpoint, data=brief_json(body).encode(), headers=headers)
     with urllib.request.urlopen(req, timeout=20) as res:
         data = json.loads(res.read(65536))
-    return data["choices"][0]["message"]["content"][:1200], (data.get("usage") or {}).get("total_tokens")
+    message = data["choices"][0]["message"]["content"]
+    require(isinstance(message, str) and message.strip(), "No AI message")
+    message = message[:1200]
+    message.encode("utf-8")
+    usage = data.get("usage")
+    tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
+    if type(tokens) is not int or not 0 <= tokens < 2**63:
+        tokens = None
+    return message, tokens
 
 
 def deliver(url, content):
@@ -465,7 +490,7 @@ class Handler(BaseHTTPRequestHandler):
                     op = svc.engines.record_start(body["url"]) if url.path=="/api/record" else svc.engines.record_stop()
                     return self.send(asyncio.run_coroutine_threadsafe(op,svc.loop).result(65))
             self.send({"error":"Unknown endpoint"},status=404)
-        except (KeyError, ValueError, TypeError, Problem) as e:
+        except (KeyError, ValueError, TypeError, Problem, RecursionError) as e:
             self.send({"error":str(e)},status=400)
         except Exception as e:
             self.send({"error":type(e).__name__},status=500)

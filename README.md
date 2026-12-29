@@ -102,14 +102,22 @@ before overhead. At a 10-second start interval even 32 workers cannot start 10,0
 jobs in a day. Batches can overlap if they take more than a day.
 
 Only GET or explicitly `read_only` browser flows automatically retry transient
-errors. Backoff doubles; HTTP mode also respects `Retry-After`. A retry replays the
+errors. Backoff doubles. HTTP requests and browser navigation respect `Retry-After`
+in seconds or as an HTTP date. A 429 without a usable header delays further starts
+for that workflow by 60 seconds. A retry replays the
 whole job. Use read-only only for work safe to repeat. GET requires final 2xx and
-any configured text and JSON paths. POST sends a stable `Idempotency-Key` and checks
+any configured text and JSON paths. Short HTTP bodies that end before their declared
+length cannot confirm success. POST sends a stable `Idempotency-Key` and checks
 a required marker, without following redirects. The receiving service must support
 that key for it to prevent duplicate effects. For browser writes make the final check
 specific to the new result. Interrupted or unverified writes go to **review**. Verify
 the outcome at the destination before using **Verified done**, **Retry** or **Skip**.
 This is not an exactly-once guarantee for external sites.
+
+The HTTP body limit is 2 MiB. The complete result, including JSON field names and
+formatting, must fit in 16 KiB of UTF-8. Browser reads preserve full text within
+that budget. Use a distinct output name per read. A check with optional text
+requires nonblank text after substitution; omit the text to check visibility alone.
 
 ## Optional AI diagnostics
 

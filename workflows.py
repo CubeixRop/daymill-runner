@@ -1,5 +1,7 @@
 """Data-only recipes. No generated code or expressions are evaluated."""
 import asyncio
+from email.utils import parsedate_to_datetime
+from http.client import HTTPException
 import json
 import os
 import re
@@ -18,6 +20,16 @@ LIMIT = 2 * 1024 * 1024
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def checked_json(value, label):
+    """Check the representation that will actually be stored in SQLite."""
+    try:
+        text = json.dumps(value, ensure_ascii=False, allow_nan=False)
+        text.encode("utf-8")
+        return text
+    except (ValueError, RecursionError):
+        raise ValueError(f"{label}: use valid Unicode and finite JSON numbers") from None
 
 
 def web_url(url):
@@ -46,12 +58,13 @@ def rows(text):
             continue
         try:
             row = json.loads(line) if line.startswith("{") else {"item": line}
-        except ValueError:
+        except (ValueError, RecursionError):
             raise ValueError(f"Input line {n}: invalid JSON object") from None
         require(isinstance(row, dict) and row and all(isinstance(v, (str, int, float))
                 for v in row.values()), f"Input line {n}: use a flat object with text or numbers")
         require(not set(row).intersection({"day", "index", "job_key"}),
                 f"Input line {n}: day, index and job_key are reserved")
+        checked_json(row, f"Input line {n}")
         yield row
 
 
@@ -60,10 +73,24 @@ def is_read(plan):
             else plan.get("read_only", False) is True)
 
 
+def check_targets(steps):
+    """Validate after substitution: an empty text filter matches every element."""
+    outputs = set()
+    for n, (op, target, *args) in enumerate(steps, 1):
+        require(target.strip(), f"Step {n}: empty target")
+        if op == "check" and args:
+            require(args[0].strip(), f"Step {n}: confirmation text is empty")
+        if op == "read":
+            name = args[0]
+            require(name.strip() and name not in outputs, f"Step {n}: use a unique, nonempty output name")
+            outputs.add(name)
+
+
 def validate(data):
     require(isinstance(data, dict), "Expected a workflow")
     name = data.get("name", "")
     require(isinstance(name, str) and 0 < len(name.strip()) <= 80, "Name required (max 80 characters)")
+    checked_json(name, "Workflow name")
     clock = data.get("time", "")
     require(isinstance(clock, str) and (clock == "" or re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", clock)),
             "Time must be HH:MM, or empty for manual use")
@@ -99,7 +126,7 @@ def validate(data):
         require(steps[-1][0] in (("check", "read") if is_read(plan) else ("check",)),
                 "End with a check of the completed result (read-only jobs can also end with read)")
         urls = [step[1] for step in steps if step[0] == "open"]
-    serialized = json.dumps(plan)
+    serialized = checked_json(plan, "Recipe")
     require(len(serialized) <= 65536, "Recipe too large")
     needed = set(TOKEN.findall(serialized)) - {"index", "day", "job_key"}
     count = 0
@@ -110,6 +137,11 @@ def validate(data):
         fake = dict(row, index=count, day="2026-01-01", job_key="example")
         for url in urls:
             web_url(render(url, fake))
+        if plan["type"] == "browser":
+            try:
+                check_targets(render(steps, fake))
+            except ValueError as e:
+                raise ValueError(f"Item {count}: {e}") from None
         if plan["type"] == "http" and not is_read(plan):
             require(render(plan["expect"], fake).strip(), "Success marker cannot be empty")
     require(count, "Enter at least one input")
@@ -126,6 +158,19 @@ class Problem(Exception):
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
+
+
+def retry_delay(status, value):
+    """Use the server's HTTP date or delta seconds, or cool down on a bare 429."""
+    value = (value or "").strip()
+    if value.isascii() and value.isdigit() and len(value) <= 10:
+        return int(value)
+    if value:
+        try:
+            return max(0, parsedate_to_datetime(value).timestamp() - time.time())
+        except (TypeError, ValueError, OverflowError, OSError):
+            pass
+    return 60 if status == 429 else 0
 
 
 def http_job(plan, key):
@@ -147,6 +192,11 @@ def http_job(plan, key):
     try:
         deadline = time.monotonic() + 45
         with client.open(req, timeout=20) as res:
+            # read1() returns EOF, rather than raising, on a short fixed-length body.
+            # HTTPResponse.length already accounts for no-content and chunked replies.
+            expected = res.length
+            if expected is not None and expected > LIMIT:
+                raise Problem("response over 2 MiB; request fewer fields")
             raw = bytearray()
             while len(raw) <= LIMIT:
                 if time.monotonic() > deadline:
@@ -157,21 +207,15 @@ def http_job(plan, key):
                 raw.extend(block)
             if len(raw) > LIMIT:
                 raise Problem("response over 2 MiB; request fewer fields")
+            if expected is not None and len(raw) != expected:
+                raise Problem("incomplete HTTP response", True)
             text = raw.decode("utf-8", errors="replace")
             result = {"status": res.status, "bytes": len(raw)}
     except urllib.error.HTTPError as e:
-        retry_after = e.headers.get("Retry-After", "")
-        try:
-            delay = max(0, int(retry_after))
-        except ValueError:
-            try:
-                from email.utils import parsedate_to_datetime
-                delay = max(0, parsedate_to_datetime(retry_after).timestamp() - time.time())
-            except (TypeError, ValueError, OverflowError):
-                delay = 0
+        delay = retry_delay(e.code, e.headers.get("Retry-After"))
         e.close()
         raise Problem(f"HTTP {e.code}", e.code in (408, 425, 429) or 500 <= e.code < 600, delay) from None
-    except (OSError, urllib.error.URLError):
+    except (OSError, HTTPException):
         raise Problem("network error", True) from None
     if plan.get("expect", "") not in text:
         raise Problem("response missing success marker")
@@ -185,7 +229,7 @@ def http_job(plan, key):
                     value = value[int(field)] if isinstance(value, list) else value[field]
                 fields[path] = value
             result["fields"] = fields
-        except (KeyError, ValueError, TypeError, IndexError):
+        except (KeyError, ValueError, TypeError, IndexError, RecursionError):
             raise Problem("missing JSON field or invalid JSON") from None
     return result
 
@@ -228,6 +272,11 @@ class Engines:
     async def execute(self, plan, key):
         if plan["type"] == "http":
             return await asyncio.to_thread(http_job, plan, key)
+        # A batch saved by an earlier version might never have passed this check.
+        try:
+            check_targets(plan["steps"])
+        except ValueError:
+            raise Problem("invalid browser target or output name") from None
         return await asyncio.wait_for(self.browse(plan), timeout=120)
 
     async def browse(self, plan):
@@ -243,8 +292,7 @@ class Engines:
                     if op == "open":
                         response = await page.goto(web_url(target), wait_until="domcontentloaded", timeout=30000)
                         if response and response.status >= 400:
-                            delay = response.headers.get("retry-after", "")
-                            wait = int(delay) if delay.isdigit() and len(delay) < 10 else (60 if response.status == 429 else 0)
+                            wait = retry_delay(response.status, response.headers.get("retry-after"))
                             raise Problem(f"HTTP {response.status}", response.status == 429 or response.status >= 500, wait)
                         continue
                     loc = page.locator(target)
@@ -262,7 +310,8 @@ class Engines:
                         await loc.wait_for(state="visible")
                     elif op == "read":
                         await loc.wait_for(state="visible")
-                        output[args[0]] = (await loc.inner_text())[:4096]
+                        # Store.finish enforces a single limit on the complete result.
+                        output[args[0]] = await loc.inner_text()
                 except Problem:
                     raise
                 except Exception as exc:
