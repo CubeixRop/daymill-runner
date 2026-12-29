@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Daymill · Batch console</title><link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f5f1;color:#1b3029;font:15px/1.5 system-ui,sans-serif}
+:root{--border:#dae0d9;--green:#14533f;--light:#e7f4e6;--muted:#60726a}
+main,header>div{width:min(1120px,93%);margin:auto}header{background:#173d33;color:white;padding:18px 0}
+.row,header>div{display:flex;gap:12px;align-items:center;flex-wrap:wrap}.between,header>div{justify-content:space-between}
+.brand{font-size:23px;letter-spacing:-1px;font-weight:750}.mark{display:inline-flex;gap:4px;transform:skew(-18deg);align-items:flex-end;height:24px}
+.mark b{background:#bce990;width:6px;height:14px;border-radius:1px}.mark b:nth-child(2){height:23px}.mark b:last-child{height:18px}
+#clock{font:13px ui-monospace,monospace;color:#dbeddf}
+main{padding:38px 0 90px}h1,h2,p,h3{margin:0}h1{font-size:clamp(30px,4vw,42px);letter-spacing:-1.7px;line-height:1.25}
+h2{font-size:21px;letter-spacing:-.6px;margin:30px 0 12px}h3{font-size:17px}
+p,small,.sub{color:var(--muted)}small{font-size:13px}button,input,textarea,a{font:inherit}button,a{cursor:pointer}
+button,.btn{background:white;border:1px solid #cad4cc;color:var(--green);padding:8px 13px;font-size:14px;font-weight:600;border-radius:8px;text-decoration:none}
+button:hover,.btn:hover{background:#f0f6ef}button:disabled{cursor:default;opacity:.48}
+button.primary{background:var(--green);color:white;border-color:var(--green)}button.primary:hover{background:#22775a}
+.hero{margin-bottom:28px}.hero button{padding:12px 18px}.panel,article,dialog{background:white;border:1px solid var(--border);border-radius:14px;overflow:hidden}
+.metrics{display:grid;grid-template-columns:repeat(4,1fr);margin-bottom:20px}
+.metrics>div{padding:20px 24px;border-right:1px solid var(--border)}.metrics>div:last-child{border:none}
+.metrics small{font-weight:600}.metrics strong{display:block;font-size:30px;letter-spacing:-1px;font-variant-numeric:tabular-nums}
+.metrics p{font-size:13px}.bad{color:#a04a17}.good{color:#146345}.dim{color:#7a837e}.empty{padding:30px;text-align:center}.empty h3{margin-bottom:5px}
+article{padding:18px 22px;margin-bottom:9px}.badge{font:600 12px system-ui;background:var(--light);color:var(--green);border-radius:25px;padding:5px 10px}
+.paused{background:#efeee9;color:#745e49}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;white-space:nowrap;text-align:left;font-variant-numeric:tabular-nums}
+th,td{padding:13px 16px;border-bottom:1px solid #e4e8e3}tr:last-child td{border-bottom:0}th{color:var(--muted);font-size:12px;font-weight:600;background:#fafbf8}
+progress{display:block;width:130px;height:7px;accent-color:#197653}.wrap{white-space:normal;word-break:break-word;min-width:180px;max-width:390px;font:13px/1.5 ui-monospace,monospace}
+dialog{width:min(840px,96%);max-height:94vh;overflow:auto;padding:24px;color:inherit}dialog::backdrop{background:#0a201b73}
+dialog h2{margin:0}.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:14px;margin:18px 0}label{font-size:14px;font-weight:600;display:block}
+input,textarea{display:block;background:#fcfdfa;color:#1b3029;border:1px solid #becac0;padding:10px;border-radius:7px;width:100%;margin:5px 0;font-weight:400}
+textarea{font:13px/1.55 ui-monospace,monospace;min-height:190px;resize:vertical;white-space:pre}code{font-size:13px;background:#edf2ed;padding:2px}
+details{margin:14px 0}summary{cursor:pointer;color:#275746;font-weight:600}.tip{padding:14px;background:#eef5e9;border-radius:9px;margin:10px 0}
+.warn{padding:12px;color:#91400f;background:#fff2df;margin:10px 0;border-radius:8px}.warn:empty{display:none}
+footer{margin-top:24px;color:var(--muted);font-size:13px}.compact button{font-size:12px;padding:6px}
+@media(max-width:710px){.metrics{grid-template-columns:1fr 1fr}.metrics>div{padding:12px}.grid{grid-template-columns:1fr}.hero{gap:18px}main{padding-top:22px}dialog{padding:14px}.row{gap:8px}}
+</style></head>
+<body>
+<header><div><div class="row brand"><span class="mark"><b></b><b></b><b></b></span>Daymill</div><span id="clock">Connecting…</span></div></header>
+<main>
+<div class="row between hero"><div><h1>Daily operations</h1><p id="subtitle">Browser and API workflows</p></div><button class="primary" id="create">＋ New workflow</button></div>
+<div role="alert" class="warn" id="error"></div>
+<section class="metrics panel" id="metrics"></section>
+<h2>Workflows</h2><section id="flows"></section>
+<h2>Recent batches</h2><div class="panel scroll" id="runs"></div>
+<section id="advice"></section>
+<footer>One batch per workflow per local day. Closing this tab leaves the runner active. Stopping the server stops scheduling.</footer>
+</main>
+<dialog id="editor"><form id="edit"><div class="row between"><h2 id="title">New workflow</h2><button type="button" id="cancel">Close</button></div>
+<div class="grid">
+<label>Workflow name<input id="name" required maxlength="80" placeholder="Daily inventory"></label>
+<label>Daily start · server time<input id="time" type="time"><small>Leave blank for manual runs.</small></label>
+<label>Seconds between job starts<input id="gap" type="number" step="any" required min="0" max="86400" value="1"></label>
+<label>Attempts for read-only jobs<input id="attempts" type="number" min="1" max="5" required value="3"></label>
+</div>
+<div class="row compact"><b>Load example</b><button type="button" data-type="get">API read</button><button type="button" data-type="browser">Browser read</button><button type="button" data-type="post">API submit</button><button type="button" id="record">Record browser…</button></div>
+<p class="tip" id="recordInfo" hidden>Use the opened browser. Hold Alt and click a visible confirmation element to record the final check. Then select Finish recording here. Typed values become input placeholders. Actions on the site are real.</p>
+<div class="grid">
+<div><label>Recipe · JSON<textarea id="plan" required spellcheck="false"></textarea></label><small>Steps run as code. Use <code>{{item}}</code> or a field name.</small></div>
+<div><label>Inputs · one job per line<textarea id="items" required spellcheck="false"></textarea></label><small id="count"></small> · <button type="button" id="import">Load .txt / .jsonl</button><input type="file" id="file" hidden style="display:none" accept=".txt,.jsonl,.ndjson"></div>
+</div>
+<details><summary>How to write a recipe</summary><p>One text value or flat JSON object per line. Built-in fields: <code>{{day}}</code>, <code>{{index}}</code>, <code>{{job_key}}</code>. Repeated inputs are separate jobs. Template values are inserted literally.</p>
+<p>HTTP: GET checks for a 2xx response; add <code>expect</code> to require text. <code>fields</code> selects JSON paths like <code>data.0.name</code>. POST requires an explicit success marker.</p>
+<p>Browser steps: <code>["open",url]</code>, <code>["click",selector]</code>, <code>["fill",selector,value]</code>, <code>["select",selector,value]</code>, <code>["press",selector,key]</code>, <code>["read",selector,outputName]</code>, <code>["check",selector,optionalText]</code>. Use read_only only if replaying the whole job is safe. For writes, check a confirmation that only appears after success.</p></details>
+<div role="alert" class="warn" id="editError"></div>
+<div class="row between"><small>Edits apply to future batches. Pacing changes immediately.</small><button class="primary" id="save">Save workflow</button></div>
+</form></dialog>
+<dialog id="detail"><div class="row between"><h2 id="batchTitle"></h2><button id="closeDetail">Close</button></div>
+<div class="row between" style="margin:16px 0"><label><input style="display:inline;width:auto" type="checkbox" id="filter"> Only failed or uncertain</label><a id="csv" class="btn">Export all rows ↓</a></div>
+<p>Showing up to 60 matching rows. For uncertain writes, check the destination before choosing a resolution.</p>
+<div id="repairBox" hidden class="tip"><p>After editing a paused workflow, apply the updated read-only recipe to unfinished rows. Completed and skipped rows stay untouched.</p><button id="repair">Update pending reads and requeue failures</button></div>
+<div role="alert" class="warn" id="detailError"></div><div class="scroll" id="jobs"></div></dialog>
+<script>
+const $=id=>document.getElementById(id), fmt=n=>Number(n).toLocaleString(), esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+let editing=null, selected=null, recording=false, busy=false, repairable=new Set();
+async function api(path,data){
+  const res=await fetch("/api/"+path,data===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json","X-Daymill":"1"},body:JSON.stringify(data)});
+  const obj=await res.json(); if(!res.ok)throw Error(obj.error); return obj;
+}
+const metric=(label,value,desc,cl="")=>`<div><small>${label}</small><strong class="${cl}">${fmt(value)}</strong><p>${desc}</p></div>`;
+const table=(heads,body)=>`<table><thead><tr>${heads.map(x=>`<th>${x}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table>`;
+function put(id,html){if($(id)._prev!==html){$(id)._prev=html;$(id).innerHTML=html}}
+async function refresh(){
+ if(busy)return;busy=true;
+ try{
+  const d=await api("status"),s=d.stats,a=d.ai;
+  $("clock").textContent="●  Runner online   /   "+d.now;
+  $("subtitle").textContent=`${d.workers} parallel workers · ${d.limit?`AI diagnostics capped at ${d.limit} calls/day`:"AI diagnostics off"}`;
+  $("error").textContent=d.warning||(d.undelivered?`${d.undelivered} report deliveries failed. Local summaries are available in data/reports.`:"");
+  repairable=new Set(d.runs.filter(r=>r.readonly&&!r.running&&(r.queued+r.failed)&&d.flows.some(f=>f.id===r.flow&&!f.active)).map(r=>r.id));
+  $("repairBox").hidden=!repairable.has(selected);
+  put("metrics",metric("Jobs today",s.total,"In today's batches")+metric("Completed",s.done,"Verified results","good")+metric("Needs attention",s.issues,"Failed or uncertain",s.issues?"bad":"")+metric("AI calls",a.calls,`${fmt(a.tokens)} reported tokens${a.unknown?" · usage pending or unknown":""}`));
+  put("flows",d.flows.map(f=>`<article class="row between"><div><div class="row"><h3>${esc(f.name)}</h3><span class="badge ${f.active?"":"paused"}">${f.active?f.clock?"Daily "+esc(f.clock):"Manual":"Paused"}</span></div><small>${fmt(f.total)} inputs · ${f.gap?`start every ${f.gap}s or slower`:"no start delay"}${f.clock&&f.first_day>d.now.slice(0,10)?" · starts "+esc(f.first_day):""}</small>${f.halt_reason?`<p class="bad">Auto-paused after repeated failures: ${esc(f.halt_reason)}</p>`:""}</div><div class="row"><button data-edit="${f.id}">Edit</button><button data-toggle="${f.id}">${f.active?"Pause":"Resume"}</button><button class="primary" data-start="${f.id}" ${f.run_today||!f.active?"disabled":""}>${f.run_today?"Batch created ✓":"Run today"}</button></div></article>`).join("")||`<div class="panel empty"><h3>Start with a repeatable task</h3><p>Choose an API or record a browser workflow, then give it one input per line.</p></div>`);
+  put("runs",d.runs.length?table(["Date","Workflow","Completed","Queued","Running","Issues","Skipped","Retries",""],d.runs.map(r=>`<tr><td>${esc(r.day)}</td><td>${esc(r.name)}</td><td>${fmt(r.done)} / ${fmt(r.total)}<progress value="${r.done}" max="${r.total}"></progress></td><td>${fmt(r.queued)}</td><td>${r.running}</td><td class="${r.failed+r.review?"bad":""}">${r.failed+r.review}</td><td>${r.skipped}</td><td>${fmt(r.retries)}</td><td><button data-show="${r.id}">Results →</button></td></tr>`).join("")):`<p class="empty">Your first batch will appear here.</p>`);
+  put("advice",d.tips.length?"<h2>AI diagnostics · today</h2>"+d.tips.map(t=>`<article>Job #${t.example} · ${esc(t.message||"Advice pending or interrupted")}</article>`).join(""):"");
+  if($("detail").open)await showJobs();
+ }catch(e){$("clock").textContent="Runner unreachable";$("error").textContent=e.message}finally{busy=false}
+}
+async function showJobs(){
+ const rid=selected, jobs=await api(`jobs?id=${rid}&issues=${+$("filter").checked}`);
+ if(rid!==selected)return;
+ put("jobs",table(["Row","Job","State","Tries","Result / error","Resolve"],jobs.map(j=>`<tr><td>${j.num}</td><td>#${j.id}</td><td>${j.state}</td><td>${j.tries}</td><td class="wrap">${esc(j.error||j.result)}</td><td class="compact">${["review","failed"].includes(j.state)?`<button data-confirmed="${j.id}">Verified done</button> <button data-retry="${j.id}">Retry</button> <button data-skip="${j.id}">Skip</button>`:""}</td></tr>`).join("")));
+}
+function count(){
+ let n=$("items").value.split(/\r?\n/).filter(l=>l.trim()).length;
+ $("count").textContent=`${fmt(n)} jobs · minimum ${Math.ceil(Math.max(0,n-1)*Number($("gap").value)/60)} min to start all`;
+}
+function load(plan,items){$("plan").value=JSON.stringify(plan,null,2);$("items").value=items;count()}
+function example(type){
+ if(type==="browser")load({type:"browser",read_only:true,steps:[["open","{{item}}"],["read","h1","heading"]]},"https://example.com/");
+ else if(type==="post")load({type:"http",method:"POST",url:"https://example.com/orders",body:{reference:"{{job_key}}",sku:"{{item}}"},expect:"{{job_key}}"},"SKU-001\nSKU-002");
+ else load({type:"http",method:"GET",url:"{{item}}",expect:"Example Domain"},"https://example.com/");
+}
+async function editor(id){
+ const f=id?await api("flow?id="+id):null;editing=id;
+ $("edit").reset();$("editError").textContent="";$("title").textContent=id?"Edit workflow":"New workflow";
+ if(f){$("name").value=f.name;$("time").value=f.clock;$("gap").value=f.gap;$("attempts").value=f.attempts;load(JSON.parse(f.plan),f.items)}
+ else example("get");
+ $("editor").showModal()
+}
+$("items").oninput=$("gap").oninput=count;
+$("import").onclick=()=>$("file").click();
+$("file").onchange=async()=>{if($("file").files.length){$("items").value=await $("file").files[0].text();count()}};
+$("filter").onchange=showJobs;
+$("closeDetail").onclick=()=>$("detail").close();
+$("repair").onclick=async()=>{
+ try{
+  await api("repair",{id:selected});$("detail").close();await refresh();
+ }catch(e){$("detailError").textContent=e.message}
+};
+$("create").onclick=()=>editor(null);
+$("cancel").onclick=()=>$("editor").close();
+$("editor").oncancel=e=>{if(recording)e.preventDefault()};
+$("edit").onsubmit=async e=>{
+ e.preventDefault();if(recording)return;
+ $("save").disabled=true;
+ try{
+   await api("save",{id:editing,name:$("name").value,time:$("time").value,gap:Number($("gap").value),attempts:Number($("attempts").value),items:$("items").value,plan:JSON.parse($("plan").value)});
+   $("editor").close();await refresh()
+ }catch(err){$("editError").textContent=err.message}finally{$("save").disabled=false}
+};
+$("record").onclick=async()=>{
+ $("editError").textContent="";$("record").disabled=true;
+ try{
+  if(recording){
+   const r=await api("finish",{});load(r.plan,Object.keys(r.example).length?JSON.stringify(r.example):"one");recording=false;
+  }else{
+   const url=prompt("Starting URL for this recording. Actions on that site are real. Finish by Alt-clicking a confirmation element.","https://example.com/");
+   if(!url)return;
+   await api("record",{url});recording=true;
+  }
+ }catch(err){$("editError").textContent=err.message;if(err.message.includes("No recording"))recording=false}
+ finally{$("record").disabled=false;$("save").disabled=$("cancel").disabled=recording;$("recordInfo").hidden=!recording;$("record").textContent=recording?"Finish recording":"Record browser…"}
+};
+document.addEventListener("click",async e=>{
+ const x=e.target.dataset;
+ try{
+  if(x.type)example(x.type);
+  else if(x.edit)await editor(+x.edit);
+  else if(x.toggle)await api("toggle",{id:+x.toggle});
+  else if(x.start)await api("start",{id:+x.start});
+  else if(x.show){selected=+x.show;$("repairBox").hidden=!repairable.has(selected);$("batchTitle").textContent="Batch #"+selected;$("detailError").textContent="";$("csv").href="/api/export?id="+selected;$("filter").checked=false;await showJobs();$("detail").showModal()}
+  else if(x.confirmed||x.retry||x.skip){
+    if(x.retry&&!confirm("Have you verified that the original action was NOT applied? Retry starts the whole job again."))return;
+    await api("resolve",{id:+(x.confirmed||x.retry||x.skip),action:x.confirmed?"confirmed":x.retry?"not_applied":"skip"});
+  }else return;
+  await refresh()
+ }catch(err){$($("detail").open?"detailError":"error").textContent=err.message}
+});
+refresh();setInterval(refresh,4000);
+</script></body></html>
