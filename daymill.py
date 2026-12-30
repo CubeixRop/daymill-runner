@@ -17,6 +17,8 @@ import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from diagnostics import (AdviceResponseError, VERIFY_WRITE, brief_json, builtin_advice,
+                         diagnostic_context, diagnostic_key, model_advice, token_allowance)
 from workflows import Engines, Problem, is_read, render, require, rows, validate
 
 
@@ -39,6 +41,13 @@ CREATE INDEX IF NOT EXISTS ready ON jobs(state, due, id);
 CREATE INDEX IF NOT EXISTS by_run ON jobs(run, state, id);
 CREATE TABLE IF NOT EXISTS advice(
  signature TEXT PRIMARY KEY, day TEXT, example INTEGER, message TEXT, tokens INTEGER);
+CREATE TABLE IF NOT EXISTS advice_jobs(
+ job INTEGER PRIMARY KEY REFERENCES jobs, tries INTEGER NOT NULL,
+ signature TEXT NOT NULL REFERENCES advice ON DELETE CASCADE);
+CREATE INDEX IF NOT EXISTS by_advice ON advice_jobs(signature, job);
+CREATE VIEW IF NOT EXISTS active_advice AS
+ SELECT a.job,a.signature,j.error FROM advice_jobs a JOIN jobs j ON a.job=j.id
+ WHERE j.tries=a.tries AND j.state IN ('failed','review');
 CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS failures(
  flow INTEGER PRIMARY KEY REFERENCES flows, category TEXT, consecutive INTEGER, halted INTEGER);
@@ -52,16 +61,29 @@ def today():
     return dt.date.today().isoformat()
 
 
-def brief_json(obj):
-    return json.dumps(obj, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-
-
 class Store:
     def __init__(self, path):
         self.mutex = threading.RLock()
         self.db = sqlite3.connect(path, timeout=15, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        advice_columns = {row[1] for row in self.db.execute("PRAGMA table_info(advice)")}
+        for name, definition in (
+            ("source", "TEXT NOT NULL DEFAULT 'model'"),
+            ("status", "TEXT NOT NULL DEFAULT 'done'"),
+            ("cache_key", "TEXT"),
+            ("completed", "REAL"),
+            ("input_tokens", "INTEGER"),
+            ("output_tokens", "INTEGER"),
+        ):
+            if name not in advice_columns:
+                self.db.execute(f"ALTER TABLE advice ADD COLUMN {name} {definition}")
+        self.db.execute("CREATE INDEX IF NOT EXISTS advice_day_source ON advice(day, source)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS advice_key ON advice(cache_key, day)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS advice_queued ON advice(status) WHERE status='queued'")
+        self.cache_days = max(0, int(os.getenv("DAYMILL_AI_CACHE_DAYS", "30")))
+        self.share_advice = os.getenv("DAYMILL_AI_SHARE") != "0"
+        self.token_budget = max(0, int(os.getenv("DAYMILL_AI_TOKENS", "0")))
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO settings VALUES ('instance',?)", (secrets.token_hex(8),))
         self.instance = self.db.execute("SELECT value FROM settings WHERE name='instance'").fetchone()[0]
@@ -69,6 +91,10 @@ class Store:
 
     def recover(self):
         with self.mutex, self.db as db:
+            # The in-memory queue is gone. A request already sent could have cost tokens.
+            db.execute("DELETE FROM advice WHERE status='queued'")
+            db.execute("""UPDATE advice SET status='failed',message='AI request interrupted; usage unknown.'
+                          WHERE status='sending'""")
             db.execute("""UPDATE jobs SET state=CASE
                 WHEN (SELECT readonly FROM runs WHERE id=jobs.run)=0 THEN 'review'
                 WHEN tries >= (SELECT attempts FROM runs WHERE id=jobs.run) THEN 'failed'
@@ -162,6 +188,7 @@ class Store:
             db.execute("UPDATE runs SET plan=?,attempts=? WHERE id=?", (f["plan"], f["attempts"], rid))
             db.execute("""UPDATE jobs SET state='queued',error='',finished=NULL,due=0
                           WHERE run=? AND state='failed'""", (rid,))
+            self._cancel_obsolete()
             self._invalidate_report(rid)
 
     def claim(self, now=None):
@@ -234,24 +261,97 @@ class Store:
                              finished=? WHERE id=?""", (time.time(), ident))
             else:
                 db.execute("UPDATE jobs SET state='skipped',finished=? WHERE id=?", (time.time(), ident))
+            self._cancel_obsolete()
 
-    def reserve(self, job, code, limit):
-        # Only constant error categories and operation names can enter the model prompt.
-        plan = json.loads(job["plan"])
-        context = {"engine": plan["type"], "error": code, "read_only": bool(job["readonly"]),
-                   "steps": [s[0] for s in plan.get("steps", [])], "tries": job["tries"]}
+    def _cancel_obsolete(self):
+        # Only unsent reservations can be refunded. Keep dispatched calls in the ledger.
+        self.db.execute("""DELETE FROM advice WHERE status='queued' AND NOT EXISTS
+                           (SELECT 1 FROM active_advice x WHERE x.signature=advice.signature)""")
+
+    def diagnose(self, job, limit):
+        with self.mutex:
+            row = self.db.execute("""SELECT error FROM jobs WHERE id=? AND tries=?
+                                     AND state IN ('failed','review')""", (job["id"], job["tries"])).fetchone()
+            if row:
+                local = builtin_advice(row["error"], job["readonly"]) if os.getenv("DAYMILL_AI_LOCAL") != "0" else None
+                if local or limit:
+                    return self.reserve(job, row["error"], limit, local=local)
+
+    def reserve(self, job, code, limit, *, local=None):
+        """Share a daily diagnostic even while the first request is queued or in flight."""
+        context = diagnostic_context(job, code)
         day = today()
-        sig = hashlib.sha256(f'{day}:{job["flow"]}:{job["plan"]}:{code}'.encode()).hexdigest()
+        # Optional scope stays local. Only the sanitized context can reach the model.
+        scope = None if self.share_advice else (job["flow"], job["plan"])
+        key = diagnostic_key(context, local, scope)
+        cutoff = time.time() - 86400 * self.cache_days
         with self.mutex, self.db as db:
-            if db.execute("SELECT count(*) FROM advice WHERE day=?", (day,)).fetchone()[0] >= limit:
-                return None
-            inserted = db.execute("INSERT OR IGNORE INTO advice VALUES(?,?,?,NULL,NULL)",
-                                  (sig, day, job["id"])).rowcount
-            return (sig, context) if inserted else None
+            existing = db.execute("""SELECT signature FROM advice WHERE cache_key=?
+                AND (status IN ('queued','sending') OR
+                    (day=? AND (source!='cache' OR completed>?))) LIMIT 1""", (key, day, cutoff)).fetchone()
+            reservation = None
+            if existing:
+                sig = existing[0]
+            else:
+                sig = secrets.token_hex(16)
+                source, status, message, completed = "local", "done", local, None
+                if not local:
+                    cached = self.cache_days and db.execute("""SELECT message,completed FROM advice
+                        WHERE cache_key=? AND source='model' AND status='done' AND completed>?
+                        ORDER BY completed DESC LIMIT 1""", (key, cutoff)).fetchone()
+                    if cached:
+                        source, message, completed = "cache", cached["message"], cached["completed"]
+                    else:
+                        used = db.execute("""SELECT count(*) FROM advice WHERE day=?
+                            AND source='model' AND status!='blocked'""", (day,)).fetchone()[0]
+                        if used >= limit:
+                            return None
+                        source, status = "model", "queued"
+                        reservation = sig, context
+                db.execute("""INSERT INTO advice(signature,day,example,message,source,status,cache_key,completed)
+                              VALUES(?,?,?,?,?,?,?,?)""", (sig, day, job["id"], message, source, status, key, completed))
+            db.execute("INSERT OR REPLACE INTO advice_jobs(job,tries,signature) VALUES(?,?,?)",
+                       (job["id"], job["tries"], sig))
+            return reservation
 
-    def advise(self, signature, message, tokens):
+    def _usage(self, day):
+        # Python sums avoid SQLite integer overflow on large provider counts.
+        rows = self.db.execute("""SELECT tokens,input_tokens,output_tokens,status FROM advice
+            WHERE day=? AND source='model' AND status IN ('sending','done','failed')""", (day,)).fetchall()
+        return dict(calls=len(rows), tokens=sum(r["tokens"] or 0 for r in rows),
+                    input_tokens=sum(r["input_tokens"] or 0 for r in rows),
+                    output_tokens=sum(r["output_tokens"] or 0 for r in rows),
+                    missing_input=sum(r["input_tokens"] is None for r in rows),
+                    missing_output=sum(r["output_tokens"] is None for r in rows),
+                    unknown=sum(r["tokens"] is None for r in rows),
+                    failed=sum(r["status"] == "failed" for r in rows), budget=self.token_budget)
+
+    def begin_advice(self, sig, context, limit):
+        """Recheck outstanding jobs and both limits immediately before sending."""
         with self.mutex, self.db as db:
-            db.execute("UPDATE advice SET message=?,tokens=? WHERE signature=?", (message, tokens, signature))
+            example = db.execute("SELECT job FROM active_advice WHERE signature=? LIMIT 1", (sig,)).fetchone()
+            if not example:
+                db.execute("DELETE FROM advice WHERE signature=? AND status='queued'", (sig,))
+                return False
+            day = today()
+            usage = self._usage(day)
+            reason = None
+            if usage["calls"] >= limit:
+                reason = "Daily AI call limit reached."
+            elif self.token_budget and usage["unknown"]:
+                reason = "AI paused: earlier token usage is unknown."
+            elif self.token_budget and usage["tokens"] + token_allowance(context) > self.token_budget:
+                reason = "Insufficient daily AI token budget for this request."
+            status = "blocked" if reason else "sending"
+            changed = db.execute("""UPDATE advice SET status=?,day=?,example=?,message=?
+                WHERE signature=? AND status='queued'""", (status, day, example[0], reason, sig)).rowcount
+            return bool(changed and not reason)
+
+    def advise(self, sig, message, usage, failed):
+        with self.mutex, self.db as db:
+            db.execute("""UPDATE advice SET message=?,tokens=?,input_tokens=?,output_tokens=?,status=?,completed=?
+                WHERE signature=? AND status='sending'""",
+                       (message, *usage, "failed" if failed else "done", time.time(), sig))
 
     def summary(self):
         with self.mutex:
@@ -270,17 +370,28 @@ class Store:
             data["stats"] = query("""SELECT count(*) total,coalesce(sum(j.state='done'),0) done,
                     coalesce(sum(j.state IN ('review','failed')),0) issues FROM jobs j
                     JOIN runs r ON j.run=r.id WHERE r.day=?""", (today(),))[0]
-            data["ai"] = query("""SELECT count(*) calls,coalesce(sum(tokens),0) tokens,
-                coalesce(sum(tokens IS NULL),0) unknown FROM advice WHERE day=?""", (today(),))[0]
-            data["tips"] = query("SELECT example,message FROM advice WHERE day=? ORDER BY rowid DESC LIMIT 8", (today(),))
+            day = today()
+            data["ai"] = self._usage(day)
+            data["ai"].update(query("""SELECT
+                coalesce(sum(status='queued'),0) queued,
+                coalesce(sum(status='blocked'),0) blocked,
+                coalesce(sum(source='cache'),0) cached,
+                coalesce(sum(source='local'),0) local
+                FROM advice WHERE day=?""", (day,))[0])
+            data["tips"] = query("""SELECT min(x.job) example, count(*) affected, x.error, a.message,
+                a.source,a.status FROM advice a JOIN active_advice x ON x.signature=a.signature
+                WHERE a.day=? GROUP BY a.signature ORDER BY a.rowid DESC LIMIT 8""", (day,))
             data["undelivered"] = self.db.execute("SELECT count(*) FROM notifications WHERE sent=0 AND attempts>=5").fetchone()[0]
             return data
 
     def details(self, ident, issues=False):
-        where = " AND state IN ('review','failed')" if issues else ""
+        where = " AND j.state IN ('review','failed')" if issues else ""
         with self.mutex:
             return [dict(row) for row in self.db.execute(
-                "SELECT id,num,state,tries,error,result FROM jobs WHERE run=?"+where+" ORDER BY id DESC LIMIT 60",
+                """SELECT j.id,j.num,j.state,j.tries,j.error,j.result,a.message advice,a.source
+                FROM jobs j LEFT JOIN advice_jobs x ON x.job=j.id AND x.tries=j.tries
+                AND j.state IN ('review','failed') LEFT JOIN advice a ON a.signature=x.signature
+                WHERE j.run=?"""+where+" ORDER BY j.id DESC LIMIT 60",
                 (ident,))]
 
     def export(self, ident):
@@ -292,28 +403,6 @@ class Store:
                                           FROM jobs WHERE run=? ORDER BY num""", (ident,)):
                 writer.writerow([f"daymill-{self.instance}-{row[0]}", *row[1:]])
         return f.getvalue().encode("utf-8-sig")
-
-
-def model_advice(context):
-    endpoint = os.getenv("DAYMILL_AI_URL", "https://api.openai.com/v1/chat/completions")
-    headers = {"Content-Type": "application/json"}
-    if os.getenv("DAYMILL_AI_KEY"):
-        headers["Authorization"] = "Bearer " + os.environ["DAYMILL_AI_KEY"]
-    body = {"model": os.environ["DAYMILL_AI_MODEL"], "max_completion_tokens": 160,
-            "messages": [{"role":"system","content":"Suggest one diagnostic and a safe fix for this automation failure. Never assume a submission failed. Be concise."},
-                         {"role":"user","content":brief_json(context)}]}
-    req = urllib.request.Request(endpoint, data=brief_json(body).encode(), headers=headers)
-    with urllib.request.urlopen(req, timeout=20) as res:
-        data = json.loads(res.read(65536))
-    message = data["choices"][0]["message"]["content"]
-    require(isinstance(message, str) and message.strip(), "No AI message")
-    message = message[:1200]
-    message.encode("utf-8")
-    usage = data.get("usage")
-    tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
-    if type(tokens) is not int or not 0 <= tokens < 2**63:
-        tokens = None
-    return message, tokens
 
 
 def deliver(url, content):
@@ -347,12 +436,12 @@ class Service:
             else:
                 problem = Problem("execution error: " + type(e).__name__)
             state = self.store.finish(job, problem=problem)
-            if self.limit and state in ("failed", "review"):
-                reservation = self.store.reserve(job, problem.code, self.limit)
-                if reservation:
-                    self.suggestions.put_nowait(reservation)
         else:
-            self.store.finish(job, output)
+            state = self.store.finish(job, output)
+        if state in ("failed", "review"):
+            reservation = self.store.diagnose(job, self.limit)
+            if reservation:
+                self.suggestions.put_nowait(reservation)
 
     async def worker(self):
         while True:
@@ -362,14 +451,28 @@ class Service:
             else:
                 await asyncio.sleep(.3)
 
+    def send_advice(self, sig, context):
+        if not self.store.begin_advice(sig, context, self.limit):
+            return
+        failed = True
+        try:
+            message, usage = model_advice(context, breakdown=True)
+            failed = False
+        except AdviceResponseError as e:
+            message, usage = str(e), e.usage
+        except Exception:
+            message, usage = "AI request unavailable. Check endpoint and model settings.", (None, None, None)
+        if not context["read_only"]:
+            message = VERIFY_WRITE + message
+        self.store.advise(sig, message, usage, failed)
+
     async def advisor(self):
         while True:
             sig, context = await self.suggestions.get()
             try:
-                message, tokens = await asyncio.to_thread(model_advice, context)
-            except Exception:
-                message, tokens = "AI request unavailable. Check endpoint and model settings.", None
-            self.store.advise(sig, message, tokens)
+                await asyncio.to_thread(self.send_advice, sig, context)
+            finally:
+                self.suggestions.task_done()
 
     def report(self):
         # Keep completed daily summaries current, including manual resolutions and old backlogs.

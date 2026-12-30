@@ -119,18 +119,51 @@ formatting, must fit in 16 KiB of UTF-8. Browser reads preserve full text within
 that budget. Use a distinct output name per read. A check with optional text
 requires nonblank text after substitution; omit the text to check visibility alone.
 
-## Optional AI diagnostics
+## Failure diagnostics
 
-No model is called during normal execution. Set `DAYMILL_AI_MODEL`, `DAYMILL_AI_CALLS`
-(daily maximum, default 0, max 100) and `DAYMILL_AI_KEY` for optional failure advice.
-`DAYMILL_AI_URL` defaults to `https://api.openai.com/v1/chat/completions`; compatible
-endpoints must accept `max_completion_tokens`. Restart after changing settings.
-The prompt uses operation names, engine, error category, attempt count and replay
-mode. It excludes inputs, selectors, page text, screenshots and URLs. One request
-is reserved per workflow version and error category per calendar day, including
-unsuccessful requests. Replies are limited to 160 completion tokens. Advice is
-displayed only; it cannot rewrite or execute a workflow. The dashboard reports
-provider-supplied token usage, which may be absent.
+Daymill gives built-in tips for common errors such as HTTP 401, 403, 404 and 429,
+ambiguous selectors, browser installation problems and result size limits. These
+work offline. A job must reach **failed** or **review** before it gets a tip.
+Successful jobs and intermediate retries never call a model. Advice cannot edit or
+run a recipe. Always check the destination before retrying an uncertain write.
+
+AI is off by default. To enable it for other failures, set `DAYMILL_AI_MODEL`,
+`DAYMILL_AI_CALLS` (daily maximum, default 0, max 100) and `DAYMILL_AI_KEY` if
+your provider requires one. `DAYMILL_AI_URL` defaults to
+`https://api.openai.com/v1/chat/completions`. Compatible endpoints must accept
+`max_completion_tokens` (160 per request). Restart after changing settings.
+
+Matching prompts share one request across workflows, including while queued.
+Resolving, retrying or repairing the last affected job releases the unsent
+reservation. A request already dispatched still counts, even if it fails or the
+job is resolved while waiting. The local calendar day of dispatch determines usage.
+The dashboard shows up to eight groups of open issues from today. **Results**
+shows the matching diagnostic for each unresolved job, including older batches.
+
+The prompt contains the engine, error category, attempt count, read-only flag
+and browser operation names. It excludes inputs, targets, URLs, page text and
+screenshots. For long recipes, Daymill sends the failing step and its neighbors,
+plus the earlier operation types and total length. Without a step number it
+samples the beginning and end. Cache entries depend on the prompt, model,
+endpoint and prompt version. Only complete, successful answers are reused
+across days. A cache hit never resets the original expiration.
+
+| Environment variable | Default | Effect |
+| --- | --- | --- |
+| `DAYMILL_AI_CACHE_DAYS` | `30` | Days to reuse a successful answer. `0` limits sharing to the same day. |
+| `DAYMILL_AI_SHARE` | `1` | Set to `0` to separate AI advice by workflow and recipe when identical symptoms have different causes. |
+| `DAYMILL_AI_FULL_STEPS` | `0` | Set to `1` for all operation names when the surrounding steps give too little context. |
+| `DAYMILL_AI_LOCAL` | `1` | Set to `0` to bypass built-in rules. With AI enabled, those errors can then use the model. |
+| `DAYMILL_AI_TOKENS` | `0` | Optional daily token budget. `0` disables this extra check. The call limit still applies. |
+
+The dashboard counts provider-reported input, output and total tokens, including
+usage returned with unusable replies. It flags missing counts. Local and cached
+diagnostics consume no call allowance. With a token budget enabled, Daymill
+checks reported usage plus a conservative estimate for the next prompt and
+full reply. It pauses further calls for the day if a previous total is unknown.
+Provider tokenization and overhead vary, so use provider-side billing limits
+for a hard spending cap. Existing SQLite databases upgrade automatically and
+retain earlier usage totals.
 
 ## Checks
 

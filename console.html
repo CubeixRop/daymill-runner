@@ -20,6 +20,9 @@ button.primary{background:var(--green);color:white;border-color:var(--green)}but
 .metrics>div{padding:20px 24px;border-right:1px solid var(--border)}.metrics>div:last-child{border:none}
 .metrics small{font-weight:600}.metrics strong{display:block;font-size:30px;letter-spacing:-1px;font-variant-numeric:tabular-nums}
 .metrics p{font-size:13px}.bad{color:#a04a17}.good{color:#146345}.dim{color:#7a837e}.empty{padding:30px;text-align:center}.empty h3{margin-bottom:5px}
+#usage{margin:-6px 0 20px;font-size:14px;font-variant-numeric:tabular-nums}
+#usage:empty{display:none}#advice p,.metrics p,#usage{overflow-wrap:anywhere}
+#advice p{color:#1b3029;margin-top:5px}.wrap small{display:block;margin-top:6px;font-family:system-ui,sans-serif}
 article{padding:18px 22px;margin-bottom:9px}.badge{font:600 12px system-ui;background:var(--light);color:var(--green);border-radius:25px;padding:5px 10px}
 .paused{background:#efeee9;color:#745e49}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;white-space:nowrap;text-align:left;font-variant-numeric:tabular-nums}
 th,td{padding:13px 16px;border-bottom:1px solid #e4e8e3}tr:last-child td{border-bottom:0}th{color:var(--muted);font-size:12px;font-weight:600;background:#fafbf8}
@@ -39,6 +42,7 @@ footer{margin-top:24px;color:var(--muted);font-size:13px}.compact button{font-si
 <div class="row between hero"><div><h1>Daily operations</h1><p id="subtitle">Browser and API workflows</p></div><button class="primary" id="create">＋ New workflow</button></div>
 <div role="alert" class="warn" id="error"></div>
 <section class="metrics panel" id="metrics"></section>
+<p id="usage"></p>
 <h2>Workflows</h2><section id="flows"></section>
 <h2>Recent batches</h2><div class="panel scroll" id="runs"></div>
 <section id="advice"></section>
@@ -76,6 +80,18 @@ async function api(path,data){
   const obj=await res.json(); if(!res.ok)throw Error(obj.error); return obj;
 }
 const metric=(label,value,desc,cl="")=>`<div><small>${label}</small><strong class="${cl}">${fmt(value)}</strong><p>${desc}</p></div>`;
+const sourceLabel=source=>({local:"Built-in",cache:"Cached AI",model:"AI"}[source]||"Diagnostic");
+function showUsage(a){
+  const parts=[];
+  const count=(value,missing,label)=>missing===a.calls?`${label} unknown`:`${label}: ${fmt(value)}${missing?" (partial)":""}`;
+  if(a.calls)parts.push(count(a.input_tokens,a.missing_input,"Input tokens"),count(a.output_tokens,a.missing_output,"Output tokens"));
+  if(a.unknown)parts.push(`Pending or unknown totals: ${fmt(a.unknown)}`);
+  if(a.failed)parts.push(`Failed requests: ${fmt(a.failed)}`);
+  if(a.queued)parts.push(`${fmt(a.queued)} queued`);
+  if(a.blocked)parts.push(`${fmt(a.blocked)} blocked by limits`);
+  if(a.local||a.cached)parts.push(`${fmt(a.local)} built-in · ${fmt(a.cached)} cached diagnostics`);
+  $("usage").textContent=parts.length?"Diagnostics today: "+parts.join(" · "):"";
+}
 const table=(heads,body)=>`<table><thead><tr>${heads.map(x=>`<th>${x}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table>`;
 function put(id,html){if($(id)._prev!==html){$(id)._prev=html;$(id).innerHTML=html}}
 async function refresh(){
@@ -87,17 +103,20 @@ async function refresh(){
   $("error").textContent=d.warning||(d.undelivered?`${d.undelivered} report deliveries failed. Local summaries are available in data/reports.`:"");
   repairable=new Set(d.runs.filter(r=>r.readonly&&!r.running&&(r.queued+r.failed)&&d.flows.some(f=>f.id===r.flow&&!f.active)).map(r=>r.id));
   $("repairBox").hidden=!repairable.has(selected);
-  put("metrics",metric("Jobs today",s.total,"In today's batches")+metric("Completed",s.done,"Verified results","good")+metric("Needs attention",s.issues,"Failed or uncertain",s.issues?"bad":"")+metric("AI calls",a.calls,`${fmt(a.tokens)} reported tokens${a.unknown?" · usage pending or unknown":""}`));
+  const tokens=a.calls&&a.unknown===a.calls?"Usage pending or unknown":`${fmt(a.tokens)} reported tokens`;
+  put("metrics",metric("Jobs today",s.total,"In today's batches")+metric("Completed",s.done,"Verified results","good")+metric("Needs attention",s.issues,"Failed or uncertain",s.issues?"bad":"")+metric("AI calls",a.calls,tokens+(a.budget?` · ${fmt(a.budget)} budget`:"")));
+  showUsage(a);
   put("flows",d.flows.map(f=>`<article class="row between"><div><div class="row"><h3>${esc(f.name)}</h3><span class="badge ${f.active?"":"paused"}">${f.active?f.clock?"Daily "+esc(f.clock):"Manual":"Paused"}</span></div><small>${fmt(f.total)} inputs · ${f.gap?`start every ${f.gap}s or slower`:"no start delay"}${f.clock&&f.first_day>d.now.slice(0,10)?" · starts "+esc(f.first_day):""}</small>${f.halt_reason?`<p class="bad">Auto-paused after repeated failures: ${esc(f.halt_reason)}</p>`:""}</div><div class="row"><button data-edit="${f.id}">Edit</button><button data-toggle="${f.id}">${f.active?"Pause":"Resume"}</button><button class="primary" data-start="${f.id}" ${f.run_today||!f.active?"disabled":""}>${f.run_today?"Batch created ✓":"Run today"}</button></div></article>`).join("")||`<div class="panel empty"><h3>Start with a repeatable task</h3><p>Choose an API or record a browser workflow, then give it one input per line.</p></div>`);
   put("runs",d.runs.length?table(["Date","Workflow","Completed","Queued","Running","Issues","Skipped","Retries",""],d.runs.map(r=>`<tr><td>${esc(r.day)}</td><td>${esc(r.name)}</td><td>${fmt(r.done)} / ${fmt(r.total)}<progress value="${r.done}" max="${r.total}"></progress></td><td>${fmt(r.queued)}</td><td>${r.running}</td><td class="${r.failed+r.review?"bad":""}">${r.failed+r.review}</td><td>${r.skipped}</td><td>${fmt(r.retries)}</td><td><button data-show="${r.id}">Results →</button></td></tr>`).join("")):`<p class="empty">Your first batch will appear here.</p>`);
-  put("advice",d.tips.length?"<h2>AI diagnostics · today</h2>"+d.tips.map(t=>`<article>Job #${t.example} · ${esc(t.message||"Advice pending or interrupted")}</article>`).join(""):"");
+  put("advice",d.tips.length?"<h2>Open issues · today’s diagnostics</h2>"+d.tips.map(t=>
+    `<article><small>${sourceLabel(t.source)} · Job #${t.example}${t.affected>1?` and ${fmt(t.affected-1)} more`:""} · ${esc(t.error)}</small><p>${esc(t.message||(t.status==="queued"?"Queued":"Awaiting advice"))}</p></article>`).join(""):"");
   if($("detail").open)await showJobs();
  }catch(e){$("clock").textContent="Runner unreachable";$("error").textContent=e.message}finally{busy=false}
 }
 async function showJobs(){
  const rid=selected, jobs=await api(`jobs?id=${rid}&issues=${+$("filter").checked}`);
  if(rid!==selected)return;
- put("jobs",table(["Row","Job","State","Tries","Result / error","Resolve"],jobs.map(j=>`<tr><td>${j.num}</td><td>#${j.id}</td><td>${j.state}</td><td>${j.tries}</td><td class="wrap">${esc(j.error||j.result)}</td><td class="compact">${["review","failed"].includes(j.state)?`<button data-confirmed="${j.id}">Verified done</button> <button data-retry="${j.id}">Retry</button> <button data-skip="${j.id}">Skip</button>`:""}</td></tr>`).join("")));
+  put("jobs",table(["Row","Job","State","Tries","Result / error","Resolve"],jobs.map(j=>`<tr><td>${j.num}</td><td>#${j.id}</td><td>${j.state}</td><td>${j.tries}</td><td class="wrap">${esc(j.error||j.result)}${j.advice?`<small>${sourceLabel(j.source)}: ${esc(j.advice)}</small>`:""}</td><td class="compact">${["review","failed"].includes(j.state)?`<button data-confirmed="${j.id}">Verified done</button> <button data-retry="${j.id}">Retry</button> <button data-skip="${j.id}">Skip</button>`:""}</td></tr>`).join("")));
 }
 function count(){
  let n=$("items").value.split(/\r?\n/).filter(l=>l.trim()).length;
